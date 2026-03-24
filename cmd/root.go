@@ -4,16 +4,18 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	zone "github.com/lrstanley/bubblezone"
 	"github.com/opencode-ai/opencode/internal/app"
+	"github.com/opencode-ai/opencode/internal/channel"
 	"github.com/opencode-ai/opencode/internal/config"
+	"github.com/opencode-ai/opencode/internal/cron"
 	"github.com/opencode-ai/opencode/internal/db"
 	"github.com/opencode-ai/opencode/internal/format"
-	"github.com/opencode-ai/opencode/internal/llm/agent"
 	"github.com/opencode-ai/opencode/internal/logging"
 	"github.com/opencode-ai/opencode/internal/pubsub"
 	"github.com/opencode-ai/opencode/internal/tui"
@@ -105,9 +107,6 @@ to assist developers in writing, debugging, and understanding code directly from
 		// Defer shutdown here so it runs for both interactive and non-interactive modes
 		defer app.Shutdown()
 
-		// Initialize MCP tools early for both modes
-		initMCPTools(ctx, app)
-
 		// Non-interactive mode
 		if prompt != "" {
 			// Run non-interactive flow using the App method
@@ -192,19 +191,6 @@ func attemptTUIRecovery(program *tea.Program) {
 	program.Quit()
 }
 
-func initMCPTools(ctx context.Context, app *app.App) {
-	go func() {
-		defer logging.RecoverPanic("MCP-goroutine", nil)
-
-		// Create a context with timeout for the initial MCP tools fetch
-		ctxWithTimeout, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-
-		// Set this up once with proper error handling
-		agent.GetMcpTools(ctxWithTimeout, app.Permissions)
-		logging.Info("MCP message handling goroutine exiting")
-	}()
-}
 
 func setupSubscriber[T any](
 	ctx context.Context,
@@ -246,17 +232,191 @@ func setupSubscriber[T any](
 	}()
 }
 
-func setupSubscriptions(app *app.App, parentCtx context.Context) (chan tea.Msg, func()) {
+func setupCronHandler(ctx context.Context, wg *sync.WaitGroup, a *app.App) {
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer logging.RecoverPanic("cron-handler", nil)
+
+		subCh := a.Scheduler.Subscribe(ctx)
+		for {
+			select {
+			case <-ctx.Done():
+				logging.Info("Cron handler shutting down")
+				return
+			case event, ok := <-subCh:
+				if !ok {
+					logging.Info("Cron subscription channel closed")
+					return
+				}
+				cronEvent := event.Payload
+				handleCronEvent(ctx, a, cronEvent)
+			}
+		}
+	}()
+}
+
+func handleCronEvent(ctx context.Context, a *app.App, event cron.CronEvent) {
+	logging.Info("Cron event received", "job_id", event.JobID, "prompt_len", len(event.Prompt))
+
+	// Find the most recent session, or create one
+	sessions, err := a.Sessions.List(ctx)
+	if err != nil {
+		logging.Error("Cron: failed to list sessions", "error", err)
+		return
+	}
+
+	var sessionID string
+	if len(sessions) > 0 {
+		sessionID = sessions[0].ID
+	} else {
+		sess, err := a.Sessions.Create(ctx, "Cron: "+event.JobID)
+		if err != nil {
+			logging.Error("Cron: failed to create session", "error", err)
+			return
+		}
+		sessionID = sess.ID
+	}
+
+	// If the agent is busy on this session, log and skip
+	if a.CoderAgent.IsSessionBusy(sessionID) {
+		logging.Warn("Cron: agent busy, skipping job", "job_id", event.JobID, "session_id", sessionID)
+		return
+	}
+
+	prompt := fmt.Sprintf("[cron:%s] %s", event.JobID, event.Prompt)
+	_, err = a.CoderAgent.Run(ctx, sessionID, prompt)
+	if err != nil {
+		logging.Error("Cron: failed to run prompt", "job_id", event.JobID, "error", err)
+	}
+}
+
+func setupChannelHandler(ctx context.Context, wg *sync.WaitGroup, a *app.App) {
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer logging.RecoverPanic("channel-handler", nil)
+
+		subCh := a.Channel.Subscribe(ctx)
+		for {
+			select {
+			case <-ctx.Done():
+				logging.Info("Channel handler shutting down")
+				return
+			case event, ok := <-subCh:
+				if !ok {
+					logging.Info("Channel subscription closed")
+					return
+				}
+				msg := event.Payload
+				handleChannelMessage(ctx, a, msg)
+			}
+		}
+	}()
+}
+
+// channelSessions maps chat_id to session ID for channel-originated conversations.
+var (
+	channelSessions   = make(map[string]string)
+	channelSessionsMu sync.Mutex
+)
+
+func handleChannelMessage(ctx context.Context, a *app.App, msg channel.ChannelMessage) {
+	chatID := msg.ChatID
+	if chatID == "" {
+		logging.Warn("Channel message has no chat_id, ignoring")
+		return
+	}
+
+	logging.Info("Handling channel message",
+		"source", msg.Source,
+		"chat_id", chatID,
+		"user", msg.User,
+		"content_len", len(msg.Content),
+	)
+
+	channelSessionsMu.Lock()
+	sessionID, exists := channelSessions[chatID]
+	channelSessionsMu.Unlock()
+
+	if exists {
+		// Verify the session still exists in the database
+		_, err := a.Sessions.Get(ctx, sessionID)
+		if err != nil {
+			logging.Warn("Channel session not found in DB, will recreate", "session_id", sessionID, "chat_id", chatID)
+			exists = false
+		}
+	}
+
+	if !exists {
+		title := fmt.Sprintf("channel:%s", chatID)
+		sess, err := a.Sessions.Create(ctx, title)
+		if err != nil {
+			logging.Error("Channel: failed to create session", "chat_id", chatID, "error", err)
+			return
+		}
+		sessionID = sess.ID
+		a.Permissions.AutoApproveSession(sessionID)
+
+		channelSessionsMu.Lock()
+		channelSessions[chatID] = sessionID
+		channelSessionsMu.Unlock()
+
+		logging.Info("Channel: created session", "session_id", sessionID, "chat_id", chatID)
+	}
+
+	if a.CoderAgent.IsSessionBusy(sessionID) {
+		logging.Warn("Channel: agent busy, skipping message", "chat_id", chatID, "session_id", sessionID)
+		return
+	}
+
+	// Build the prompt with channel context so the agent knows to reply via MCP
+	prompt := buildChannelPrompt(msg)
+
+	_, err := a.CoderAgent.Run(ctx, sessionID, prompt)
+	if err != nil {
+		logging.Error("Channel: failed to run agent", "chat_id", chatID, "error", err)
+	}
+}
+
+func buildChannelPrompt(msg channel.ChannelMessage) string {
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("<channel source=%q chat_id=%q message_id=%q user=%q ts=%q>\n",
+		msg.Source, msg.ChatID, msg.MessageID, msg.User, msg.Timestamp))
+	b.WriteString(msg.Content)
+	b.WriteString("\n</channel>")
+
+	b.WriteString("\n\n")
+	b.WriteString("[CHANNEL CONTEXT] This message arrived from an external channel (")
+	b.WriteString(msg.Source)
+	b.WriteString("). You MUST reply using the MCP telegram reply tool with chat_id=\"")
+	b.WriteString(msg.ChatID)
+	b.WriteString("\". Do NOT output a plain text response — use the tool to send your reply back to the channel.")
+
+	if msg.ImagePath != "" {
+		b.WriteString(fmt.Sprintf("\n\nThe sender attached an image at path: %s — read it if relevant.", msg.ImagePath))
+	}
+
+	return b.String()
+}
+
+func setupSubscriptions(a *app.App, parentCtx context.Context) (chan tea.Msg, func()) {
 	ch := make(chan tea.Msg, 100)
 
 	wg := sync.WaitGroup{}
 	ctx, cancel := context.WithCancel(parentCtx) // Inherit from parent context
 
 	setupSubscriber(ctx, &wg, "logging", logging.Subscribe, ch)
-	setupSubscriber(ctx, &wg, "sessions", app.Sessions.Subscribe, ch)
-	setupSubscriber(ctx, &wg, "messages", app.Messages.Subscribe, ch)
-	setupSubscriber(ctx, &wg, "permissions", app.Permissions.Subscribe, ch)
-	setupSubscriber(ctx, &wg, "coderAgent", app.CoderAgent.Subscribe, ch)
+	setupSubscriber(ctx, &wg, "sessions", a.Sessions.Subscribe, ch)
+	setupSubscriber(ctx, &wg, "messages", a.Messages.Subscribe, ch)
+	setupSubscriber(ctx, &wg, "permissions", a.Permissions.Subscribe, ch)
+	setupSubscriber(ctx, &wg, "coderAgent", a.CoderAgent.Subscribe, ch)
+	// Channel messages are handled by the channel handler, not the TUI.
+	// They trigger the agent loop directly and route responses via MCP.
+	setupChannelHandler(ctx, &wg, a)
+
+	// Start cron event handler to inject prompts into the agent
+	setupCronHandler(ctx, &wg, a)
 
 	cleanupFunc := func() {
 		logging.Info("Cancelling all subscriptions")

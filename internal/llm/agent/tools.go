@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 
+	"github.com/opencode-ai/opencode/internal/cron"
 	"github.com/opencode-ai/opencode/internal/history"
 	"github.com/opencode-ai/opencode/internal/llm/tools"
 	"github.com/opencode-ai/opencode/internal/lsp"
@@ -17,9 +18,11 @@ func CoderAgentTools(
 	messages message.Service,
 	history history.Service,
 	lspClients map[string]*lsp.Client,
+	mcpPool *MCPClientPool,
+	scheduler *cron.Scheduler,
 ) []tools.BaseTool {
 	ctx := context.Background()
-	otherTools := GetMcpTools(ctx, permissions)
+	otherTools := GetMcpToolsFromPool(ctx, mcpPool, permissions)
 	if len(lspClients) > 0 {
 		otherTools = append(otherTools, tools.NewDiagnosticsTool(lspClients))
 	}
@@ -35,7 +38,12 @@ func CoderAgentTools(
 			tools.NewViewTool(lspClients),
 			tools.NewPatchTool(lspClients, permissions, history),
 			tools.NewWriteTool(lspClients, permissions, history),
+			tools.NewMemoryReadTool(),
+			tools.NewMemoryWriteTool(),
 			NewAgentTool(sessions, messages, lspClients),
+			tools.NewCronCreateTool(scheduler),
+			tools.NewCronDeleteTool(scheduler),
+			tools.NewCronListTool(scheduler),
 		}, otherTools...,
 	)
 }

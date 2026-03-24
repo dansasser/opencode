@@ -1,0 +1,34 @@
+[Unit]
+Description=Harness Agent — persistent AI coding assistant
+After=network.target ollama.service
+Wants=ollama.service
+
+[Service]
+Type=simple
+User=%i
+Group=%i
+WorkingDirectory=/opt/ai/bots/%i
+ExecStart=/opt/ai/bots/%i/deploy/harness-wrapper.sh
+Restart=always
+RestartSec=10
+
+# Environment
+Environment=HARNESS_SESSION=harness
+Environment=HARNESS_BINARY=/usr/local/bin/harness
+Environment=HARNESS_WORKING_DIR=/opt/ai/bots/%i
+Environment=OLLAMA_HOST=http://127.0.0.1:11434
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=false
+ReadWritePaths=/opt/ai/bots/%i
+PrivateTmp=true
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=harness-%i
+
+[Install]
+WantedBy=multi-user.target

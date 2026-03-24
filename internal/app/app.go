@@ -9,7 +9,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/opencode-ai/opencode/internal/channel"
 	"github.com/opencode-ai/opencode/internal/config"
+	"github.com/opencode-ai/opencode/internal/cron"
 	"github.com/opencode-ai/opencode/internal/db"
 	"github.com/opencode-ai/opencode/internal/format"
 	"github.com/opencode-ai/opencode/internal/history"
@@ -27,10 +29,13 @@ type App struct {
 	Messages    message.Service
 	History     history.Service
 	Permissions permission.Service
+	Channel     channel.Service
 
 	CoderAgent agent.Service
+	Scheduler  *cron.Scheduler
 
 	LSPClients map[string]*lsp.Client
+	MCPPool    *agent.MCPClientPool
 
 	clientsMutex sync.RWMutex
 
@@ -45,16 +50,27 @@ func New(ctx context.Context, conn *sql.DB) (*App, error) {
 	messages := message.NewService(q)
 	files := history.NewService(q, conn)
 
+	scheduler := cron.NewScheduler()
+	channelSvc := channel.NewService()
+
 	app := &App{
 		Sessions:    sessions,
 		Messages:    messages,
 		History:     files,
 		Permissions: permission.NewPermissionService(),
+		Channel:     channelSvc,
+		Scheduler:   scheduler,
 		LSPClients:  make(map[string]*lsp.Client),
 	}
 
 	// Initialize theme based on configuration
 	app.initTheme()
+
+	// Initialize persistent MCP client pool
+	app.MCPPool = agent.NewMCPClientPool(ctx)
+
+	// Register channel notification handler on all MCP servers
+	app.MCPPool.OnNotification(channel.NotificationMethod, channelSvc.HandleNotification)
 
 	// Initialize LSP clients in the background
 	go app.initLSPClients(ctx)
@@ -70,12 +86,17 @@ func New(ctx context.Context, conn *sql.DB) (*App, error) {
 			app.Messages,
 			app.History,
 			app.LSPClients,
+			app.MCPPool,
+			scheduler,
 		),
 	)
 	if err != nil {
 		logging.Error("Failed to create coder agent", err)
 		return nil, err
 	}
+
+	// Start the cron scheduler
+	scheduler.Start(ctx)
 
 	return app, nil
 }
@@ -162,6 +183,11 @@ func (a *App) RunNonInteractive(ctx context.Context, prompt string, outputFormat
 
 // Shutdown performs a clean shutdown of the application
 func (app *App) Shutdown() {
+	// Stop the cron scheduler
+	if app.Scheduler != nil {
+		app.Scheduler.Stop()
+	}
+
 	// Cancel all watcher goroutines
 	app.cancelFuncsMutex.Lock()
 	for _, cancel := range app.watcherCancelFuncs {
@@ -182,5 +208,10 @@ func (app *App) Shutdown() {
 			logging.Error("Failed to shutdown LSP client", "name", name, "error", err)
 		}
 		cancel()
+	}
+
+	// Shutdown MCP client pool
+	if app.MCPPool != nil {
+		app.MCPPool.Close()
 	}
 }
