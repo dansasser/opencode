@@ -31,6 +31,7 @@ type App struct {
 	CoderAgent agent.Service
 
 	LSPClients map[string]*lsp.Client
+	MCPPool    *agent.MCPClientPool
 
 	clientsMutex sync.RWMutex
 
@@ -56,6 +57,9 @@ func New(ctx context.Context, conn *sql.DB) (*App, error) {
 	// Initialize theme based on configuration
 	app.initTheme()
 
+	// Initialize persistent MCP client pool
+	app.MCPPool = agent.NewMCPClientPool(ctx)
+
 	// Initialize LSP clients in the background
 	go app.initLSPClients(ctx)
 
@@ -70,6 +74,7 @@ func New(ctx context.Context, conn *sql.DB) (*App, error) {
 			app.Messages,
 			app.History,
 			app.LSPClients,
+			app.MCPPool,
 		),
 	)
 	if err != nil {
@@ -182,5 +187,10 @@ func (app *App) Shutdown() {
 			logging.Error("Failed to shutdown LSP client", "name", name, "error", err)
 		}
 		cancel()
+	}
+
+	// Shutdown MCP client pool
+	if app.MCPPool != nil {
+		app.MCPPool.Close()
 	}
 }
