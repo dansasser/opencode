@@ -11,6 +11,7 @@ import (
 	zone "github.com/lrstanley/bubblezone"
 	"github.com/opencode-ai/opencode/internal/app"
 	"github.com/opencode-ai/opencode/internal/config"
+	"github.com/opencode-ai/opencode/internal/cron"
 	"github.com/opencode-ai/opencode/internal/db"
 	"github.com/opencode-ai/opencode/internal/format"
 	"github.com/opencode-ai/opencode/internal/llm/agent"
@@ -246,17 +247,79 @@ func setupSubscriber[T any](
 	}()
 }
 
-func setupSubscriptions(app *app.App, parentCtx context.Context) (chan tea.Msg, func()) {
+func setupCronHandler(ctx context.Context, wg *sync.WaitGroup, a *app.App) {
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer logging.RecoverPanic("cron-handler", nil)
+
+		subCh := a.Scheduler.Subscribe(ctx)
+		for {
+			select {
+			case <-ctx.Done():
+				logging.Info("Cron handler shutting down")
+				return
+			case event, ok := <-subCh:
+				if !ok {
+					logging.Info("Cron subscription channel closed")
+					return
+				}
+				cronEvent := event.Payload
+				handleCronEvent(ctx, a, cronEvent)
+			}
+		}
+	}()
+}
+
+func handleCronEvent(ctx context.Context, a *app.App, event cron.CronEvent) {
+	logging.Info("Cron event received", "job_id", event.JobID, "prompt_len", len(event.Prompt))
+
+	// Find the most recent session, or create one
+	sessions, err := a.Sessions.List(ctx)
+	if err != nil {
+		logging.Error("Cron: failed to list sessions", "error", err)
+		return
+	}
+
+	var sessionID string
+	if len(sessions) > 0 {
+		sessionID = sessions[0].ID
+	} else {
+		sess, err := a.Sessions.Create(ctx, "Cron: "+event.JobID)
+		if err != nil {
+			logging.Error("Cron: failed to create session", "error", err)
+			return
+		}
+		sessionID = sess.ID
+	}
+
+	// If the agent is busy on this session, log and skip
+	if a.CoderAgent.IsSessionBusy(sessionID) {
+		logging.Warn("Cron: agent busy, skipping job", "job_id", event.JobID, "session_id", sessionID)
+		return
+	}
+
+	prompt := fmt.Sprintf("[cron:%s] %s", event.JobID, event.Prompt)
+	_, err = a.CoderAgent.Run(ctx, sessionID, prompt)
+	if err != nil {
+		logging.Error("Cron: failed to run prompt", "job_id", event.JobID, "error", err)
+	}
+}
+
+func setupSubscriptions(a *app.App, parentCtx context.Context) (chan tea.Msg, func()) {
 	ch := make(chan tea.Msg, 100)
 
 	wg := sync.WaitGroup{}
 	ctx, cancel := context.WithCancel(parentCtx) // Inherit from parent context
 
 	setupSubscriber(ctx, &wg, "logging", logging.Subscribe, ch)
-	setupSubscriber(ctx, &wg, "sessions", app.Sessions.Subscribe, ch)
-	setupSubscriber(ctx, &wg, "messages", app.Messages.Subscribe, ch)
-	setupSubscriber(ctx, &wg, "permissions", app.Permissions.Subscribe, ch)
-	setupSubscriber(ctx, &wg, "coderAgent", app.CoderAgent.Subscribe, ch)
+	setupSubscriber(ctx, &wg, "sessions", a.Sessions.Subscribe, ch)
+	setupSubscriber(ctx, &wg, "messages", a.Messages.Subscribe, ch)
+	setupSubscriber(ctx, &wg, "permissions", a.Permissions.Subscribe, ch)
+	setupSubscriber(ctx, &wg, "coderAgent", a.CoderAgent.Subscribe, ch)
+
+	// Start cron event handler to inject prompts into the agent
+	setupCronHandler(ctx, &wg, a)
 
 	cleanupFunc := func() {
 		logging.Info("Cancelling all subscriptions")

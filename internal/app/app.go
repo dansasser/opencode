@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/opencode-ai/opencode/internal/config"
+	"github.com/opencode-ai/opencode/internal/cron"
 	"github.com/opencode-ai/opencode/internal/db"
 	"github.com/opencode-ai/opencode/internal/format"
 	"github.com/opencode-ai/opencode/internal/history"
@@ -29,6 +30,7 @@ type App struct {
 	Permissions permission.Service
 
 	CoderAgent agent.Service
+	Scheduler  *cron.Scheduler
 
 	LSPClients map[string]*lsp.Client
 
@@ -45,11 +47,14 @@ func New(ctx context.Context, conn *sql.DB) (*App, error) {
 	messages := message.NewService(q)
 	files := history.NewService(q, conn)
 
+	scheduler := cron.NewScheduler()
+
 	app := &App{
 		Sessions:    sessions,
 		Messages:    messages,
 		History:     files,
 		Permissions: permission.NewPermissionService(),
+		Scheduler:   scheduler,
 		LSPClients:  make(map[string]*lsp.Client),
 	}
 
@@ -70,12 +75,16 @@ func New(ctx context.Context, conn *sql.DB) (*App, error) {
 			app.Messages,
 			app.History,
 			app.LSPClients,
+			scheduler,
 		),
 	)
 	if err != nil {
 		logging.Error("Failed to create coder agent", err)
 		return nil, err
 	}
+
+	// Start the cron scheduler
+	scheduler.Start(ctx)
 
 	return app, nil
 }
@@ -162,6 +171,11 @@ func (a *App) RunNonInteractive(ctx context.Context, prompt string, outputFormat
 
 // Shutdown performs a clean shutdown of the application
 func (app *App) Shutdown() {
+	// Stop the cron scheduler
+	if app.Scheduler != nil {
+		app.Scheduler.Stop()
+	}
+
 	// Cancel all watcher goroutines
 	app.cancelFuncsMutex.Lock()
 	for _, cancel := range app.watcherCancelFuncs {
