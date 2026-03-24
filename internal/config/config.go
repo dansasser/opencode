@@ -54,6 +54,11 @@ type Agent struct {
 type Provider struct {
 	APIKey   string `json:"apiKey"`
 	Disabled bool   `json:"disabled"`
+
+	// Ollama-specific fields
+	Endpoint      string `json:"endpoint,omitempty"`
+	DefaultModel  string `json:"defaultModel,omitempty"`
+	PullOnMissing bool   `json:"pullOnMissing,omitempty"`
 }
 
 // Data defines storage configuration.
@@ -518,7 +523,7 @@ func validateAgent(cfg *Config, name AgentName, agent Agent) error {
 			}
 			logging.Info("added provider from environment", "provider", provider)
 		}
-	} else if providerCfg.Disabled || providerCfg.APIKey == "" {
+	} else if providerCfg.Disabled || (providerCfg.APIKey == "" && provider != models.ProviderOllama) {
 		// Provider is disabled or has no API key
 		logging.Warn("provider is disabled or has no API key, reverting to default",
 			"agent", name,
@@ -563,7 +568,7 @@ func validateAgent(cfg *Config, name AgentName, agent Agent) error {
 	}
 
 	// Validate reasoning effort for models that support reasoning
-	if model.CanReason && provider == models.ProviderOpenAI || provider == models.ProviderLocal {
+	if model.CanReason && (provider == models.ProviderOpenAI || provider == models.ProviderLocal || provider == models.ProviderOllama) {
 		if agent.ReasoningEffort == "" {
 			// Set default reasoning effort for models that support it
 			logging.Info("setting default reasoning effort for model that supports reasoning",
@@ -620,6 +625,10 @@ func Validate() error {
 
 	// Validate providers
 	for provider, providerCfg := range cfg.Providers {
+		// Ollama doesn't require an API key
+		if provider == models.ProviderOllama {
+			continue
+		}
 		if providerCfg.APIKey == "" && !providerCfg.Disabled {
 			fmt.Printf("provider has no API key, marking as disabled %s", provider)
 			logging.Warn("provider has no API key, marking as disabled", "provider", provider)
@@ -663,6 +672,9 @@ func getProviderAPIKey(provider models.ModelProvider) string {
 		if hasVertexAICredentials() {
 			return "vertex-ai-credentials-available"
 		}
+	case models.ProviderOllama:
+		// Ollama doesn't need an API key
+		return "ollama-local"
 	}
 	return ""
 }
