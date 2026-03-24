@@ -107,6 +107,18 @@ func (p *MCPClientPool) IsConnected(serverName string) bool {
 	return pc.connected
 }
 
+// OnNotification registers a notification handler on every client in the pool
+// for the given method. This is useful for subscribing to cross-cutting
+// notifications (e.g. channel messages) regardless of which MCP server sends them.
+func (p *MCPClientPool) OnNotification(method string, handler NotificationHandler) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+
+	for _, pc := range p.clients {
+		pc.OnNotification(method, handler)
+	}
+}
+
 // Close shuts down all persistent clients and stops reconnection loops.
 func (p *MCPClientPool) Close() {
 	close(p.done)

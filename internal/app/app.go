@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/opencode-ai/opencode/internal/channel"
 	"github.com/opencode-ai/opencode/internal/config"
 	"github.com/opencode-ai/opencode/internal/cron"
 	"github.com/opencode-ai/opencode/internal/db"
@@ -28,6 +29,7 @@ type App struct {
 	Messages    message.Service
 	History     history.Service
 	Permissions permission.Service
+	Channel     channel.Service
 
 	CoderAgent agent.Service
 	Scheduler  *cron.Scheduler
@@ -49,12 +51,14 @@ func New(ctx context.Context, conn *sql.DB) (*App, error) {
 	files := history.NewService(q, conn)
 
 	scheduler := cron.NewScheduler()
+	channelSvc := channel.NewService()
 
 	app := &App{
 		Sessions:    sessions,
 		Messages:    messages,
 		History:     files,
 		Permissions: permission.NewPermissionService(),
+		Channel:     channelSvc,
 		Scheduler:   scheduler,
 		LSPClients:  make(map[string]*lsp.Client),
 	}
@@ -64,6 +68,9 @@ func New(ctx context.Context, conn *sql.DB) (*App, error) {
 
 	// Initialize persistent MCP client pool
 	app.MCPPool = agent.NewMCPClientPool(ctx)
+
+	// Register channel notification handler on all MCP servers
+	app.MCPPool.OnNotification(channel.NotificationMethod, channelSvc.HandleNotification)
 
 	// Initialize LSP clients in the background
 	go app.initLSPClients(ctx)

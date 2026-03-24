@@ -300,6 +300,7 @@ func setupSubscriptions(a *app.App, parentCtx context.Context) (chan tea.Msg, fu
 	setupSubscriber(ctx, &wg, "messages", a.Messages.Subscribe, ch)
 	setupSubscriber(ctx, &wg, "permissions", a.Permissions.Subscribe, ch)
 	setupSubscriber(ctx, &wg, "coderAgent", a.CoderAgent.Subscribe, ch)
+	setupSubscriber(ctx, &wg, "channel", a.Channel.Subscribe, ch)
 
 	// Start cron event handler to inject prompts into the agent
 	setupCronHandler(ctx, &wg, a)
