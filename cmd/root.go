@@ -4,12 +4,14 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	zone "github.com/lrstanley/bubblezone"
 	"github.com/opencode-ai/opencode/internal/app"
+	"github.com/opencode-ai/opencode/internal/channel"
 	"github.com/opencode-ai/opencode/internal/config"
 	"github.com/opencode-ai/opencode/internal/cron"
 	"github.com/opencode-ai/opencode/internal/db"
@@ -289,6 +291,115 @@ func handleCronEvent(ctx context.Context, a *app.App, event cron.CronEvent) {
 	}
 }
 
+func setupChannelHandler(ctx context.Context, wg *sync.WaitGroup, a *app.App) {
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer logging.RecoverPanic("channel-handler", nil)
+
+		subCh := a.Channel.Subscribe(ctx)
+		for {
+			select {
+			case <-ctx.Done():
+				logging.Info("Channel handler shutting down")
+				return
+			case event, ok := <-subCh:
+				if !ok {
+					logging.Info("Channel subscription closed")
+					return
+				}
+				msg := event.Payload
+				handleChannelMessage(ctx, a, msg)
+			}
+		}
+	}()
+}
+
+// channelSessions maps chat_id to session ID for channel-originated conversations.
+var (
+	channelSessions   = make(map[string]string)
+	channelSessionsMu sync.Mutex
+)
+
+func handleChannelMessage(ctx context.Context, a *app.App, msg channel.ChannelMessage) {
+	chatID := msg.ChatID
+	if chatID == "" {
+		logging.Warn("Channel message has no chat_id, ignoring")
+		return
+	}
+
+	logging.Info("Handling channel message",
+		"source", msg.Source,
+		"chat_id", chatID,
+		"user", msg.User,
+		"content_len", len(msg.Content),
+	)
+
+	channelSessionsMu.Lock()
+	sessionID, exists := channelSessions[chatID]
+	channelSessionsMu.Unlock()
+
+	if exists {
+		// Verify the session still exists in the database
+		_, err := a.Sessions.Get(ctx, sessionID)
+		if err != nil {
+			logging.Warn("Channel session not found in DB, will recreate", "session_id", sessionID, "chat_id", chatID)
+			exists = false
+		}
+	}
+
+	if !exists {
+		title := fmt.Sprintf("channel:%s", chatID)
+		sess, err := a.Sessions.Create(ctx, title)
+		if err != nil {
+			logging.Error("Channel: failed to create session", "chat_id", chatID, "error", err)
+			return
+		}
+		sessionID = sess.ID
+		a.Permissions.AutoApproveSession(sessionID)
+
+		channelSessionsMu.Lock()
+		channelSessions[chatID] = sessionID
+		channelSessionsMu.Unlock()
+
+		logging.Info("Channel: created session", "session_id", sessionID, "chat_id", chatID)
+	}
+
+	if a.CoderAgent.IsSessionBusy(sessionID) {
+		logging.Warn("Channel: agent busy, skipping message", "chat_id", chatID, "session_id", sessionID)
+		return
+	}
+
+	// Build the prompt with channel context so the agent knows to reply via MCP
+	prompt := buildChannelPrompt(msg)
+
+	_, err := a.CoderAgent.Run(ctx, sessionID, prompt)
+	if err != nil {
+		logging.Error("Channel: failed to run agent", "chat_id", chatID, "error", err)
+	}
+}
+
+func buildChannelPrompt(msg channel.ChannelMessage) string {
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("<channel source=%q chat_id=%q message_id=%q user=%q ts=%q>\n",
+		msg.Source, msg.ChatID, msg.MessageID, msg.User, msg.Timestamp))
+	b.WriteString(msg.Content)
+	b.WriteString("\n</channel>")
+
+	b.WriteString("\n\n")
+	b.WriteString("[CHANNEL CONTEXT] This message arrived from an external channel (")
+	b.WriteString(msg.Source)
+	b.WriteString("). You MUST reply using the MCP telegram reply tool with chat_id=\"")
+	b.WriteString(msg.ChatID)
+	b.WriteString("\". Do NOT output a plain text response — use the tool to send your reply back to the channel.")
+
+	if msg.ImagePath != "" {
+		b.WriteString(fmt.Sprintf("\n\nThe sender attached an image at path: %s — read it if relevant.", msg.ImagePath))
+	}
+
+	return b.String()
+}
+
 func setupSubscriptions(a *app.App, parentCtx context.Context) (chan tea.Msg, func()) {
 	ch := make(chan tea.Msg, 100)
 
@@ -300,7 +411,9 @@ func setupSubscriptions(a *app.App, parentCtx context.Context) (chan tea.Msg, fu
 	setupSubscriber(ctx, &wg, "messages", a.Messages.Subscribe, ch)
 	setupSubscriber(ctx, &wg, "permissions", a.Permissions.Subscribe, ch)
 	setupSubscriber(ctx, &wg, "coderAgent", a.CoderAgent.Subscribe, ch)
-	setupSubscriber(ctx, &wg, "channel", a.Channel.Subscribe, ch)
+	// Channel messages are handled by the channel handler, not the TUI.
+	// They trigger the agent loop directly and route responses via MCP.
+	setupChannelHandler(ctx, &wg, a)
 
 	// Start cron event handler to inject prompts into the agent
 	setupCronHandler(ctx, &wg, a)
