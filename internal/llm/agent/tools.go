@@ -36,6 +36,8 @@ func CoderAgentTools(
 			tools.NewViewTool(lspClients),
 			tools.NewPatchTool(lspClients, permissions, history),
 			tools.NewWriteTool(lspClients, permissions, history),
+			tools.NewMemoryReadTool(),
+			tools.NewMemoryWriteTool(),
 			NewAgentTool(sessions, messages, lspClients),
 		}, otherTools...,
 	)

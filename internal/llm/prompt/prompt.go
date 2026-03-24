@@ -10,6 +10,7 @@ import (
 	"github.com/opencode-ai/opencode/internal/config"
 	"github.com/opencode-ai/opencode/internal/llm/models"
 	"github.com/opencode-ai/opencode/internal/logging"
+	"github.com/opencode-ai/opencode/internal/memory"
 )
 
 func GetAgentPrompt(agentName config.AgentName, provider models.ModelProvider) string {
@@ -32,7 +33,13 @@ func GetAgentPrompt(agentName config.AgentName, provider models.ModelProvider) s
 		contextContent := getContextFromPaths()
 		logging.Debug("Context content", "Context", contextContent)
 		if contextContent != "" {
-			return fmt.Sprintf("%s\n\n# Project-Specific Context\n Make sure to follow the instructions in the context below\n%s", basePrompt, contextContent)
+			basePrompt = fmt.Sprintf("%s\n\n# Project-Specific Context\n Make sure to follow the instructions in the context below\n%s", basePrompt, contextContent)
+		}
+
+		// Inject memory index into context
+		memoryContent := getMemoryIndex()
+		if memoryContent != "" {
+			basePrompt = fmt.Sprintf("%s\n\n# Memory\nThe following is your persistent memory index. Use memory_read to read specific entries and memory_write to create or update memories.\n\n%s", basePrompt, memoryContent)
 		}
 	}
 	return basePrompt
@@ -134,4 +141,17 @@ func processFile(filePath string) string {
 		return ""
 	}
 	return "# From:" + filePath + "\n" + string(content)
+}
+
+func getMemoryIndex() string {
+	cfg := config.Get()
+	if cfg == nil {
+		return ""
+	}
+	content, err := memory.ReadIndex(cfg.WorkingDir)
+	if err != nil {
+		logging.Debug("Failed to read memory index", "error", err)
+		return ""
+	}
+	return content
 }
